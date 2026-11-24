@@ -8,14 +8,15 @@ use super::{ChargeState, DeviceKind, WirelessDevice};
 const POWER_SUPPLY: &str = "/sys/class/power_supply";
 
 /// Reads every wireless device currently exposed by the kernel.
-pub fn scan() -> Vec<WirelessDevice> {
+///
+/// An unreadable tree is an error, not an empty list: the caller has to be
+/// able to tell "no peripherals" from "the kernel would not talk to me".
+pub fn scan() -> std::io::Result<Vec<WirelessDevice>> {
     scan_in(Path::new(POWER_SUPPLY))
 }
 
-fn scan_in(root: &Path) -> Vec<WirelessDevice> {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
+fn scan_in(root: &Path) -> std::io::Result<Vec<WirelessDevice>> {
+    let entries = std::fs::read_dir(root)?;
 
     let mut devices: Vec<WirelessDevice> = entries
         .flatten()
@@ -25,7 +26,7 @@ fn scan_in(root: &Path) -> Vec<WirelessDevice> {
     // Reachable devices first, so a peripheral that is switched off does not
     // push the live ones down the list.
     devices.sort_by(super::by_reachability);
-    devices
+    Ok(devices)
 }
 
 fn read_device(dir: &Path) -> Option<WirelessDevice> {
@@ -48,13 +49,19 @@ fn read_device(dir: &Path) -> Option<WirelessDevice> {
     let name = if model.is_empty() { id.clone() } else { model };
 
     let capacity = read_capacity(dir);
-    let mut state = ChargeState::from_sysfs(&read_attr(dir, "status").unwrap_or_default());
+    let reported = ChargeState::from_sysfs(&read_attr(dir, "status").unwrap_or_default());
 
     // Plenty of devices report `Discharging` no matter what, so a battery at
-    // full is reported as full.
-    if capacity == Some(100) {
-        state = ChargeState::Full;
-    }
+    // full is reported as full. This is a display correction only: the
+    // reachability check below has to see the state the device actually
+    // reported, because the Logitech quirk treats a known state as proof the
+    // link is up. Feeding it `Full` here would report a switched-off
+    // peripheral at 100% as connected, permanently.
+    let state = if capacity == Some(100) {
+        ChargeState::Full
+    } else {
+        reported
+    };
 
     Some(WirelessDevice {
         id,
@@ -62,7 +69,7 @@ fn read_device(dir: &Path) -> Option<WirelessDevice> {
         kind,
         capacity,
         state,
-        connected: read_connected(dir, &scope, state),
+        connected: read_connected(dir, &scope, reported),
         wireless,
     })
 }
@@ -80,7 +87,7 @@ fn read_capacity(dir: &Path) -> Option<u8> {
         "normal" => 55,
         "low" => 10,
         "critical" => 5,
-        "unknown" => 50,
+        "unknown" => return None,
         _ => return None,
     };
 
@@ -160,6 +167,15 @@ fn infer_kind(kind: DeviceKind, model: &str) -> DeviceKind {
         DeviceKind::Mouse
     } else if model.contains("keyboard") {
         DeviceKind::Keyboard
+    } else if model.contains("gamepad")
+        || model.contains("game pad")
+        || model.contains("dualsense")
+        || model.contains("dualshock")
+        || model.contains("xbox")
+        || model.contains("joy-con")
+        || model.contains("8bitdo")
+    {
+        DeviceKind::Gamepad
     } else if model.contains("headset")
         || model.contains("headphone")
         || model.contains("airpods")
@@ -260,6 +276,24 @@ mod tests {
         );
         assert_eq!(infer_kind(DeviceKind::Other, "UPS"), DeviceKind::Other);
         assert_eq!(infer_kind(DeviceKind::Mouse, "anything"), DeviceKind::Mouse);
+    }
+
+    #[test]
+    fn infers_a_gamepad_from_the_model_name() {
+        // A dongle reports `type=Battery`, so the model name is the only
+        // signal for the icon: before this, only Bluetooth gamepads got one.
+        assert_eq!(
+            infer_kind(DeviceKind::Other, "8BitDo Pro 2 Gamepad"),
+            DeviceKind::Gamepad
+        );
+        assert_eq!(
+            infer_kind(DeviceKind::Other, "Sony DualSense Wireless Controller"),
+            DeviceKind::Gamepad
+        );
+        assert_eq!(
+            infer_kind(DeviceKind::Other, "Xbox Wireless Controller"),
+            DeviceKind::Gamepad
+        );
     }
 
     #[test]
@@ -465,6 +499,31 @@ mod tests {
     }
 
     #[test]
+    fn logitech_offline_at_full_capacity_is_disconnected() {
+        // Regression: the capacity==100 override used to run before the
+        // reachability check, so a switched-off Logitech peripheral that was
+        // last seen at 100% satisfied the quirk's "state is known" test and
+        // stayed in the panel forever.
+        let fixture = Fixture::new(
+            "logitech-off-full",
+            &[
+                ("type", "Mouse"),
+                ("scope", "Device"),
+                ("online", "0"),
+                ("status", "Unknown"),
+                ("manufacturer", "Logitech"),
+                ("capacity", "100"),
+            ],
+        );
+
+        let device = read_device(&fixture.0).unwrap();
+
+        assert_eq!(device.state, ChargeState::Full);
+        assert!(!device.connected);
+        assert_eq!(device.status_label(), "Disconnected");
+    }
+
+    #[test]
     fn other_vendors_offline_is_disconnected() {
         let fixture = Fixture::new(
             "other-vendor-off",
@@ -529,12 +588,37 @@ mod tests {
         assert_eq!(read_device(&fixture.0).unwrap().capacity, None);
     }
 
+    #[test]
+    fn unknown_capacity_level_is_not_a_percentage() {
+        // The kernel reports `Unknown` when the driver cannot determine the
+        // level. Rendering that as 50% invented a number, and hid the `--`
+        // placeholder that exists for exactly this case.
+        let fixture = Fixture::new(
+            "unknown-level",
+            &[
+                ("type", "Mouse"),
+                ("scope", "Device"),
+                ("capacity_level", "Unknown"),
+            ],
+        );
+
+        assert_eq!(read_device(&fixture.0).unwrap().capacity, None);
+    }
+
+    #[test]
+    fn an_unreadable_power_supply_tree_is_an_error() {
+        let missing = std::env::temp_dir().join("wireless-applet-no-such-tree");
+        let _ = fs::remove_dir_all(&missing);
+
+        assert!(scan_in(&missing).is_err());
+    }
+
     /// Smoke test against the live sysfs tree, so the heuristics can be checked
     /// against real hardware. Run with `cargo test -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn scans_the_live_system() {
-        let devices = scan();
+        let devices = scan().expect("the power supply tree should be readable");
         println!("{devices:#?}");
         assert!(!devices.is_empty(), "expected at least one wireless device");
     }

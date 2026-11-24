@@ -12,11 +12,11 @@ use cosmic::iced::{Alignment, Length, Rectangle, Subscription};
 use cosmic::surface::action::{app_popup, destroy_popup};
 use cosmic::theme;
 use cosmic::widget::{
-    Id as WidgetId, autosize, button, column, divider, icon, row, spin_button, text, toggler,
+    Id as WidgetId, autosize, button, column, divider, icon, row, text, text_input, toggler,
 };
 use cosmic::Element;
 
-use crate::backend::{self, BackendEvent, ChargeState, WirelessDevice};
+use crate::backend::{self, BackendEvent, ChargeState, Fault, WirelessDevice};
 use crate::config::{APP_ID, Config, ICON, MAX_LOW_THRESHOLD, MIN_LOW_THRESHOLD};
 use crate::fl;
 
@@ -31,16 +31,24 @@ pub struct Applet {
     core: Core,
     popup: Option<Id>,
     devices: Vec<WirelessDevice>,
+    faults: Vec<Fault>,
     config: Config,
+    /// The text in the threshold field, which may not parse yet.
+    threshold_draft: String,
 }
 
 impl Default for Applet {
     fn default() -> Self {
+        let config = Config::default();
+        let threshold_draft = config.low_threshold.to_string();
+
         Self {
             core: Core::default(),
             popup: None,
             devices: Vec::new(),
-            config: Config::default(),
+            faults: Vec::new(),
+            config,
+            threshold_draft,
         }
     }
 }
@@ -53,7 +61,8 @@ pub enum Message {
     ConfigChanged(Config),
     ToggleShowPercentage(bool),
     ToggleHideDisconnected(bool),
-    SetLowThreshold(u8),
+    ThresholdDraft(String),
+    ThresholdSubmit,
 }
 
 impl Applet {
@@ -151,12 +160,29 @@ impl cosmic::Application for Applet {
                     self.popup = None;
                 }
             }
-            Message::Backend(BackendEvent::Snapshot(devices)) => {
-                self.devices = devices;
+            Message::Backend(BackendEvent::Snapshot(snapshot)) => {
+                self.devices = snapshot.devices;
+                self.faults = snapshot.faults;
             }
             Message::ConfigChanged(config) => {
+                // A hand-edited or truncated file can hold anything, and an
+                // out-of-range threshold colours every device as low.
+                let threshold =
+                    config.low_threshold.clamp(MIN_LOW_THRESHOLD, MAX_LOW_THRESHOLD);
+
+                if threshold != config.low_threshold {
+                    tracing::warn!(
+                        stored = config.low_threshold,
+                        "low threshold out of range, clamped"
+                    );
+                }
+
                 tracing::debug!(?config, "config loaded");
-                self.config = config;
+                self.config = Config {
+                    low_threshold: threshold,
+                    ..config
+                };
+                self.threshold_draft = threshold.to_string();
             }
             Message::ToggleShowPercentage(enabled) => {
                 self.config.show_percentage = enabled;
@@ -166,10 +192,20 @@ impl cosmic::Application for Applet {
                 self.config.hide_disconnected = enabled;
                 self.config.write();
             }
-            Message::SetLowThreshold(threshold) => {
-                self.config.low_threshold = threshold.clamp(MIN_LOW_THRESHOLD, MAX_LOW_THRESHOLD);
-                self.config.write();
+            Message::ThresholdDraft(text) => {
+                self.threshold_draft = text;
             }
+            Message::ThresholdSubmit => match self.threshold_draft.trim().parse::<u8>() {
+                Ok(value) => {
+                    let threshold = value.clamp(MIN_LOW_THRESHOLD, MAX_LOW_THRESHOLD);
+                    self.config.low_threshold = threshold;
+                    self.config.write();
+                    self.threshold_draft = threshold.to_string();
+                }
+                // Put the stored value back rather than leave text on screen
+                // that could not be applied.
+                Err(_) => self.threshold_draft = self.config.low_threshold.to_string(),
+            },
         }
 
         Task::none()
@@ -268,6 +304,8 @@ impl cosmic::Application for Applet {
                                 state.core.applet.popup_container::<Message>(popup_content(
                                     &state.devices,
                                     &state.config,
+                                    &state.faults,
+                                    &state.threshold_draft,
                                 )),
                             )
                             .map(cosmic::Action::App)
@@ -283,7 +321,12 @@ impl cosmic::Application for Applet {
     fn view_window(&self, _id: Id) -> Element<'_, Message> {
         self.core
             .applet
-            .popup_container::<Message>(popup_content(&self.devices, &self.config))
+            .popup_container::<Message>(popup_content(
+                &self.devices,
+                &self.config,
+                &self.faults,
+                &self.threshold_draft,
+            ))
             .into()
     }
 
@@ -292,8 +335,27 @@ impl cosmic::Application for Applet {
     }
 }
 
+/// What to say when the device list comes out empty.
+///
+/// An unreadable source, an empty desk and a filter that hid everything are
+/// three different problems that used to read the same way.
+fn empty_message(devices: &[WirelessDevice], faults: &[Fault], config: &Config) -> String {
+    if !faults.is_empty() {
+        fl!("devices-unreadable")
+    } else if config.hide_disconnected && !devices.is_empty() {
+        fl!("all-disconnected")
+    } else {
+        fl!("no-devices")
+    }
+}
+
 /// The popup: the device list, then the settings.
-fn popup_content<'a>(devices: &'a [WirelessDevice], config: &'a Config) -> Element<'a, Message> {
+fn popup_content<'a>(
+    devices: &'a [WirelessDevice],
+    config: &'a Config,
+    faults: &[Fault],
+    threshold_draft: &'a str,
+) -> Element<'a, Message> {
     let Spacing {
         space_xxs, space_s, ..
     } = theme::active().cosmic().spacing;
@@ -306,7 +368,7 @@ fn popup_content<'a>(devices: &'a [WirelessDevice], config: &'a Config) -> Eleme
     let mut rows: Vec<Element<'_, Message>> = Vec::with_capacity(visible.len());
 
     if visible.is_empty() {
-        rows.push(padded_control(text::body(fl!("no-devices"))).into());
+        rows.push(padded_control(text::body(empty_message(devices, faults, config))).into());
     } else {
         for device in visible {
             rows.push(device_row(device, config.low_threshold));
@@ -335,14 +397,16 @@ fn popup_content<'a>(devices: &'a [WirelessDevice], config: &'a Config) -> Eleme
                 text::body(fl!("low-threshold"))
                     .width(Length::Fill)
                     .into(),
-                spin_button(
-                    format!("{}%", config.low_threshold),
-                    config.low_threshold,
-                    5u8,
-                    MIN_LOW_THRESHOLD,
-                    MAX_LOW_THRESHOLD,
-                    Message::SetLowThreshold,
+                // A text field rather than a spin button: the chevrons are
+                // pointer-only, so this setting had no keyboard path at all.
+                text_input(
+                    format!("{MIN_LOW_THRESHOLD}-{MAX_LOW_THRESHOLD}"),
+                    threshold_draft,
                 )
+                .label(fl!("low-threshold"))
+                .on_input(Message::ThresholdDraft)
+                .on_submit(|_| Message::ThresholdSubmit)
+                .width(Length::Fixed(72.0))
                 .into(),
             ])
             .align_y(Alignment::Center)

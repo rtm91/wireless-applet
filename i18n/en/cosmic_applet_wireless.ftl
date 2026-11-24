@@ -1,4 +1,6 @@
 no-devices = No wireless devices found
+devices-unreadable = Could not read the device list
+all-disconnected = Every device is switched off or out of range
 show-percentage = Show percentage in panel
 hide-disconnected = Hide disconnected devices
 low-threshold = Low battery warning

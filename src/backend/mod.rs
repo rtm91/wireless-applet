@@ -136,9 +136,30 @@ impl ChargeState {
     }
 }
 
+/// A source that could not be read during a scan.
+///
+/// Without this the panel cannot tell an empty desk from a broken backend:
+/// both used to arrive as an empty device list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// `/sys/class/power_supply` could not be read.
+    Sysfs,
+    /// BlueZ did not answer.
+    Bluetooth,
+}
+
+/// One scan of both sources.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub devices: Vec<WirelessDevice>,
+    /// Sources that failed on this scan. When this is not empty, `devices` is
+    /// the last good list rather than a fresh one.
+    pub faults: Vec<Fault>,
+}
+
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
-    Snapshot(Vec<WirelessDevice>),
+    Snapshot(Snapshot),
 }
 
 /// How often the power supplies are re-read.
@@ -149,6 +170,15 @@ pub enum BackendEvent {
 /// nothing is written to sysfs there is no inotify notification either. A
 /// scan is a handful of small file reads, so a short interval is cheap.
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long a single BlueZ call may take before it counts as a failure.
+///
+/// Without a bound, a `GetManagedObjects` call that bluetoothd accepts but
+/// never answers leaves the scan pending forever: no snapshot is published,
+/// the connection is never re-checked, and the panel keeps its last
+/// percentages until the applet is restarted. Expiry is reported through the
+/// usual path, and the next poll reconnects.
+const METHOD_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Reachable devices first, so a peripheral that is switched off does not push
 /// the live ones down the list.
@@ -205,7 +235,14 @@ struct BluezLink {
 }
 
 impl BluezLink {
-    async fn scan(&mut self) -> Vec<WirelessDevice> {
+    /// Returns the Bluetooth devices, or `None` when the source could not be
+    /// read.
+    ///
+    /// `None` means "unknown", not "no devices". Publishing an empty list
+    /// would drop every Bluetooth peripheral from the panel, and because BlueZ
+    /// wins the merge against its sysfs twin, a bluetoothd restart would make
+    /// each of those devices reappear under a different id.
+    async fn scan(&mut self) -> Option<Vec<WirelessDevice>> {
         if self
             .connection
             .as_ref()
@@ -215,27 +252,31 @@ impl BluezLink {
         }
 
         if self.connection.is_none() {
-            match zbus::Connection::system().await {
+            match zbus::connection::Builder::system()
+                .method_timeout(METHOD_TIMEOUT)
+                .build()
+                .await
+            {
                 Ok(connection) => self.connection = Some(connection),
                 Err(err) => {
                     self.report(&err);
-                    return Vec::new();
+                    return None;
                 }
             }
         }
 
         let Some(connection) = self.connection.as_ref() else {
-            return Vec::new();
+            return None;
         };
 
         match bluez::scan(connection).await {
             Ok(devices) => {
                 self.failing = false;
-                devices
+                Some(devices)
             }
             Err(err) => {
                 self.report(&err);
-                Vec::new()
+                None
             }
         }
     }
@@ -249,14 +290,89 @@ impl BluezLink {
     }
 }
 
+/// The last successful scan of each source.
+///
+/// A failed source falls back to its own previous result rather than to the
+/// previous merged list, because the two fail independently: BlueZ is
+/// optional, and a machine without bluetoothd still has to show its 2.4 GHz
+/// peripherals.
+#[derive(Debug, Default)]
+struct LastGood {
+    sysfs: Option<Vec<WirelessDevice>>,
+    bluez: Option<Vec<WirelessDevice>>,
+}
+
+impl LastGood {
+    /// Records one scan of both sources and returns what to publish.
+    fn record(
+        &mut self,
+        sysfs: Option<Vec<WirelessDevice>>,
+        bluez: Option<Vec<WirelessDevice>>,
+    ) -> Snapshot {
+        let mut faults = Vec::with_capacity(2);
+
+        match sysfs {
+            Some(devices) => self.sysfs = Some(devices),
+            // sysfs is not optional: if it cannot be read, no peripheral can
+            // be found at all.
+            None => faults.push(Fault::Sysfs),
+        }
+
+        match bluez {
+            Some(devices) => self.bluez = Some(devices),
+            // BlueZ is optional, so a source that was never reachable is the
+            // documented supported state, not a fault. Only a source that
+            // worked and then stopped counts as one.
+            None if self.bluez.is_some() => faults.push(Fault::Bluetooth),
+            None => {}
+        }
+
+        Snapshot {
+            devices: merge(
+                self.sysfs.clone().unwrap_or_default(),
+                self.bluez.clone().unwrap_or_default(),
+            ),
+            faults,
+        }
+    }
+}
+
+/// Reads both sources once.
+async fn scan_once(bluez: &mut BluezLink, last: &mut LastGood, previous: &Snapshot) -> Snapshot {
+    // The `kysona` driver computes `capacity` and `status` on read, so this
+    // can block on a HID transaction. The applet runs on libcosmic's
+    // single-worker runtime, where blocking here would stall every other task,
+    // including the zbus work this same scan is about to wait on.
+    let sysfs = match tokio::task::spawn_blocking(sysfs::scan).await {
+        Ok(Ok(devices)) => Some(devices),
+        Ok(Err(err)) => {
+            // Only on the transition, so a permanently unreadable tree does
+            // not write a warning every second.
+            if !previous.faults.contains(&Fault::Sysfs) {
+                tracing::warn!(?err, "failed to read the power supplies");
+            }
+
+            None
+        }
+        Err(err) => {
+            tracing::warn!(?err, "the power supply scan did not finish");
+
+            None
+        }
+    };
+
+    last.record(sysfs, bluez.scan().await)
+}
+
 /// Emits a snapshot on start and again whenever the devices change.
 pub fn subscription() -> Subscription<BackendEvent> {
     Subscription::run_with("wireless-backend", |_| {
         stream::channel(16, |mut output: Sender<BackendEvent>| async move {
             let mut bluez = BluezLink::default();
+            let mut last_good = LastGood::default();
 
-            let mut last = merge(sysfs::scan(), bluez.scan().await);
-            let _ = output.send(BackendEvent::Snapshot(last.clone())).await;
+            let mut current = scan_once(&mut bluez, &mut last_good, &Snapshot::default()).await;
+            let _ = output.send(BackendEvent::Snapshot(current.clone())).await;
 
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
 
@@ -305,6 +421,10 @@ pub fn subscription() -> Subscription<BackendEvent> {
             // The monitor still earns its keep for genuine hotplug, such as the
             // receiver being plugged in or pulled out.
             let mut interval = tokio::time::interval(POLL_INTERVAL);
+            // A scan that overruns the interval must delay the next one rather
+            // than queue it: the default `Burst` repays every missed tick with
+            // a back-to-back rescan, exactly when the machine is already busy.
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await;
 
             loop {
@@ -315,13 +435,13 @@ pub fn subscription() -> Subscription<BackendEvent> {
                     _ = interval.tick() => {}
                 }
 
-                let devices = merge(sysfs::scan(), bluez.scan().await);
-                if devices == last {
+                let snapshot = scan_once(&mut bluez, &mut last_good, &current).await;
+                if snapshot == current {
                     continue;
                 }
 
-                last = devices.clone();
-                let _ = output.send(BackendEvent::Snapshot(devices)).await;
+                current = snapshot.clone();
+                let _ = output.send(BackendEvent::Snapshot(snapshot)).await;
             }
         })
     })
@@ -404,6 +524,66 @@ mod tests {
 
         assert_eq!(merged[0].name, "Alpha");
         assert_eq!(merged[1].name, "Zeta");
+    }
+
+    #[test]
+    fn a_missing_bluetooth_service_is_not_a_fault() {
+        // BlueZ is optional, so a machine that has never reached it must still
+        // show its sysfs peripherals and must not claim anything is broken.
+        let mut last = LastGood::default();
+
+        let snapshot = last.record(Some(vec![device("a", "Compx VXE", true)]), None);
+
+        assert_eq!(snapshot.devices.len(), 1);
+        assert!(snapshot.faults.is_empty());
+    }
+
+    #[test]
+    fn a_failed_sysfs_keeps_the_bluetooth_devices() {
+        let mut last = LastGood::default();
+        let airpods = device("/org/bluez/hci0/dev_68_CA_C4_D3_21_90", "AirPods Pro", true);
+        last.record(Some(vec![device("a", "Compx VXE", true)]), Some(vec![airpods.clone()]));
+
+        let snapshot = last.record(None, Some(vec![airpods]));
+
+        assert_eq!(snapshot.faults, vec![Fault::Sysfs]);
+        assert_eq!(snapshot.devices.len(), 2);
+    }
+
+    #[test]
+    fn a_bluetooth_outage_keeps_its_last_devices() {
+        let mut last = LastGood::default();
+        let airpods = device("/org/bluez/hci0/dev_68_CA_C4_D3_21_90", "AirPods Pro", true);
+        last.record(Some(Vec::new()), Some(vec![airpods.clone()]));
+
+        let snapshot = last.record(Some(Vec::new()), None);
+
+        assert_eq!(snapshot.faults, vec![Fault::Bluetooth]);
+        assert_eq!(snapshot.devices, vec![airpods]);
+    }
+
+    #[test]
+    fn a_clean_scan_clears_the_faults() {
+        let mut last = LastGood::default();
+        last.record(None, None);
+
+        let snapshot = last.record(Some(Vec::new()), Some(Vec::new()));
+
+        assert!(snapshot.faults.is_empty());
+    }
+
+    /// Exercises the whole scan path against the live system, including the
+    /// blocking-pool hop for sysfs. Run with
+    /// `cargo test -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn scans_both_sources() {
+        let mut bluez = BluezLink::default();
+        let mut last = LastGood::default();
+
+        let snapshot = scan_once(&mut bluez, &mut last, &Snapshot::default()).await;
+
+        println!("{snapshot:#?}");
     }
 
     #[test]

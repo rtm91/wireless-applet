@@ -35,8 +35,6 @@ pub struct WirelessDevice {
     /// mouse that is switched off or out of range reports `online=0` while
     /// leaving its last known capacity in place.
     pub connected: bool,
-    /// The device reports charging wirelessly.
-    pub wireless: bool,
 }
 
 impl WirelessDevice {
@@ -171,6 +169,20 @@ pub enum BackendEvent {
 /// scan is a handful of small file reads, so a short interval is cheap.
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long the udev monitor waits for an event before checking whether the
+/// applet is still listening.
+const MONITOR_TIMEOUT_MS: i32 = 1_000;
+
+/// How often BlueZ is asked for its object tree.
+///
+/// The sysfs poll has to stay short because the `kysona` driver never signals a
+/// change, but that argument does not extend to a full `GetManagedObjects`
+/// walk: it marshals every adapter, device and remote GATT object BlueZ knows
+/// about, and this process deserializes all of it into a nested map. A battery
+/// moves over minutes, so a slower cadence is still responsive while cutting
+/// the bus traffic tenfold.
+const BLUEZ_INTERVAL: Duration = Duration::from_secs(10);
+
 /// How long a single BlueZ call may take before it counts as a failure.
 ///
 /// Without a bound, a `GetManagedObjects` call that bluetoothd accepts but
@@ -192,13 +204,26 @@ fn by_reachability(a: &WirelessDevice, b: &WirelessDevice) -> Ordering {
 ///
 /// A Bluetooth peripheral can appear in both: the kernel exposes a
 /// `power_supply` for HID devices it drives, and BlueZ reports the same battery
-/// over D-Bus. BlueZ wins, because it knows the real link state.
+/// over D-Bus. Each source keeps what it is authoritative for rather than one
+/// replacing the other. BlueZ knows the link state and carries the alias, but
+/// reports no charge state, so the kernel's `status` is preserved: discarding
+/// the whole sysfs row made a peripheral that was plugged in and charging read
+/// as "Connected" instead of "Charging".
 fn merge(sysfs: Vec<WirelessDevice>, bluez: Vec<WirelessDevice>) -> Vec<WirelessDevice> {
     let mut devices = bluez;
 
     for device in sysfs {
-        if !devices.iter().any(|known| same_device(known, &device)) {
-            devices.push(device);
+        match devices.iter_mut().find(|known| same_device(known, &device)) {
+            Some(known) => {
+                if known.state == ChargeState::Unknown {
+                    known.state = device.state;
+                }
+
+                if known.capacity.is_none() {
+                    known.capacity = device.capacity;
+                }
+            }
+            None => devices.push(device),
         }
     }
 
@@ -207,8 +232,29 @@ fn merge(sysfs: Vec<WirelessDevice>, bluez: Vec<WirelessDevice>) -> Vec<Wireless
 }
 
 /// The MAC address BlueZ encodes in a device's object path.
+///
+/// Only a complete address is accepted. A partial one turns the substring
+/// match in [`same_device`] into a wildcard, because `contains("")` holds for
+/// every string, and a path ending in `dev_` would then match — and hide —
+/// every sysfs device on the machine.
 fn bluez_address(id: &str) -> Option<String> {
+    // sysfs supply names are not object paths, and `merge` compares entries
+    // from either source.
+    if !id.starts_with('/') {
+        return None;
+    }
+
     let address = id.rsplit('/').next()?.strip_prefix("dev_")?;
+    let octets: Vec<&str> = address.split('_').collect();
+
+    let complete = octets.len() == 6
+        && octets
+            .iter()
+            .all(|octet| octet.len() == 2 && octet.chars().all(|c| c.is_ascii_hexdigit()));
+
+    if !complete {
+        return None;
+    }
 
     Some(address.replace('_', ":").to_ascii_lowercase())
 }
@@ -232,6 +278,9 @@ fn same_device(bluez: &WirelessDevice, sysfs: &WirelessDevice) -> bool {
 struct BluezLink {
     connection: Option<zbus::Connection>,
     failing: bool,
+    /// Whether BlueZ has ever answered. Only a source that worked and then
+    /// stopped is an outage; a desktop without bluetoothd is supported.
+    succeeded: bool,
 }
 
 impl BluezLink {
@@ -271,7 +320,12 @@ impl BluezLink {
 
         match bluez::scan(connection).await {
             Ok(devices) => {
-                self.failing = false;
+                if self.failing {
+                    tracing::info!("bluetooth is reachable again");
+                    self.failing = false;
+                }
+
+                self.succeeded = true;
                 Some(devices)
             }
             Err(err) => {
@@ -282,15 +336,26 @@ impl BluezLink {
     }
 
     /// Logs a failure once, rather than on every poll.
+    ///
+    /// BlueZ is optional, so a machine that never reached it only gets a
+    /// debug line. A source that worked and then stopped is a fault the user
+    /// should be able to see in the log.
     fn report(&mut self, err: &zbus::Error) {
-        if !self.failing {
-            tracing::debug!(?err, "bluetooth unavailable");
-            self.failing = true;
+        if self.failing {
+            return;
         }
+
+        if self.succeeded {
+            tracing::warn!(?err, "bluetooth stopped answering");
+        } else {
+            tracing::debug!(?err, "bluetooth unavailable");
+        }
+
+        self.failing = true;
     }
 }
 
-/// The last successful scan of each source.
+/// The last good scan of each source, and which sources are unreadable.
 ///
 /// A failed source falls back to its own previous result rather than to the
 /// previous merged list, because the two fail independently: BlueZ is
@@ -300,45 +365,64 @@ impl BluezLink {
 struct LastGood {
     sysfs: Option<Vec<WirelessDevice>>,
     bluez: Option<Vec<WirelessDevice>>,
+    /// Whether BlueZ has answered at least once, which is what separates a
+    /// machine without bluetoothd from one whose bluetoothd stopped.
+    bluez_seen: bool,
+    faults: Vec<Fault>,
 }
 
 impl LastGood {
-    /// Records one scan of both sources and returns what to publish.
-    fn record(
-        &mut self,
-        sysfs: Option<Vec<WirelessDevice>>,
-        bluez: Option<Vec<WirelessDevice>>,
-    ) -> Snapshot {
-        let mut faults = Vec::with_capacity(2);
-
-        match sysfs {
-            Some(devices) => self.sysfs = Some(devices),
+    /// Records a sysfs scan. `None` means the tree could not be read.
+    fn record_sysfs(&mut self, devices: Option<Vec<WirelessDevice>>) {
+        match devices {
+            Some(devices) => {
+                self.sysfs = Some(devices);
+                self.faults.retain(|fault| *fault != Fault::Sysfs);
+            }
             // sysfs is not optional: if it cannot be read, no peripheral can
             // be found at all.
-            None => faults.push(Fault::Sysfs),
+            None => self.raise(Fault::Sysfs),
         }
+    }
 
-        match bluez {
-            Some(devices) => self.bluez = Some(devices),
+    /// Records a BlueZ scan. `None` means the source could not be read.
+    fn record_bluez(&mut self, devices: Option<Vec<WirelessDevice>>) {
+        match devices {
+            Some(devices) => {
+                self.bluez = Some(devices);
+                self.bluez_seen = true;
+                self.faults.retain(|fault| *fault != Fault::Bluetooth);
+            }
             // BlueZ is optional, so a source that was never reachable is the
             // documented supported state, not a fault. Only a source that
             // worked and then stopped counts as one.
-            None if self.bluez.is_some() => faults.push(Fault::Bluetooth),
+            None if self.bluez_seen => self.raise(Fault::Bluetooth),
             None => {}
         }
+    }
 
+    /// What to publish: both sources merged, with the faults as they stand.
+    fn snapshot(&self) -> Snapshot {
         Snapshot {
             devices: merge(
                 self.sysfs.clone().unwrap_or_default(),
                 self.bluez.clone().unwrap_or_default(),
             ),
-            faults,
+            faults: self.faults.clone(),
+        }
+    }
+
+    /// Records a fault that was not there yet, so callers can log the
+    /// transition rather than every poll.
+    fn raise(&mut self, fault: Fault) {
+        if !self.faults.contains(&fault) {
+            self.faults.push(fault);
         }
     }
 }
 
-/// Reads both sources once.
-async fn scan_once(bluez: &mut BluezLink, last: &mut LastGood, previous: &Snapshot) -> Snapshot {
+/// Reads whichever sources are due, and returns what to publish.
+async fn scan_once(bluez: &mut BluezLink, last: &mut LastGood, scan_bluez: bool) -> Snapshot {
     // The `kysona` driver computes `capacity` and `status` on read, so this
     // can block on a HID transaction. The applet runs on libcosmic's
     // single-worker runtime, where blocking here would stall every other task,
@@ -348,7 +432,7 @@ async fn scan_once(bluez: &mut BluezLink, last: &mut LastGood, previous: &Snapsh
         Ok(Err(err)) => {
             // Only on the transition, so a permanently unreadable tree does
             // not write a warning every second.
-            if !previous.faults.contains(&Fault::Sysfs) {
+            if !last.faults.contains(&Fault::Sysfs) {
                 tracing::warn!(?err, "failed to read the power supplies");
             }
 
@@ -361,7 +445,15 @@ async fn scan_once(bluez: &mut BluezLink, last: &mut LastGood, previous: &Snapsh
         }
     };
 
-    last.record(sysfs, bluez.scan().await)
+    last.record_sysfs(sysfs);
+
+    // Skipped rather than failed: a source that is not due keeps both its last
+    // result and its fault state.
+    if scan_bluez {
+        last.record_bluez(bluez.scan().await);
+    }
+
+    last.snapshot()
 }
 
 /// Emits a snapshot on start and again whenever the devices change.
@@ -371,8 +463,16 @@ pub fn subscription() -> Subscription<BackendEvent> {
             let mut bluez = BluezLink::default();
             let mut last_good = LastGood::default();
 
-            let mut current = scan_once(&mut bluez, &mut last_good, &Snapshot::default()).await;
-            let _ = output.send(BackendEvent::Snapshot(current.clone())).await;
+            let mut current = scan_once(&mut bluez, &mut last_good, true).await;
+
+            if output
+                .send(BackendEvent::Snapshot(current.clone()))
+                .await
+                .is_err()
+            {
+                tracing::debug!("the applet stopped listening, ending the backend");
+                return;
+            }
 
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
 
@@ -393,9 +493,18 @@ pub fn subscription() -> Subscription<BackendEvent> {
                 tracing::debug!("udev monitor listening on power_supply");
 
                 loop {
+                    // Bounded rather than infinite so the thread can notice
+                    // that its receiver is gone: an applet removed from the
+                    // panel should not leave a thread parked on a monitor
+                    // socket for the rest of the session.
+                    if tx.is_closed() {
+                        break;
+                    }
+
                     let mut fds = [PollFd::new(&socket, PollFlags::IN)];
 
-                    match poll(&mut fds, -1) {
+                    match poll(&mut fds, MONITOR_TIMEOUT_MS) {
+                        // Nothing arrived, so re-check the receiver first.
                         Ok(0) => continue,
                         Ok(_) => {}
                         Err(Errno::INTR) => continue,
@@ -403,6 +512,18 @@ pub fn subscription() -> Subscription<BackendEvent> {
                             tracing::warn!(?err, "udev poll failed");
                             break;
                         }
+                    }
+
+                    // A level-triggered error keeps `poll` returning
+                    // immediately while the socket yields no events, which
+                    // spins a core with nothing to log. Check the flags
+                    // instead of reading every wakeup as data.
+                    if fds[0]
+                        .revents()
+                        .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
+                    {
+                        tracing::warn!("udev monitor failed, polling only");
+                        break;
                     }
 
                     // The monitor socket is non-blocking, so every queued event
@@ -416,6 +537,8 @@ pub fn subscription() -> Subscription<BackendEvent> {
                         break;
                     }
                 }
+
+                tracing::debug!("udev monitor stopped");
             });
 
             // The monitor still earns its keep for genuine hotplug, such as the
@@ -427,21 +550,39 @@ pub fn subscription() -> Subscription<BackendEvent> {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await;
 
+            let mut bluez_interval = tokio::time::interval(BLUEZ_INTERVAL);
+            bluez_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            bluez_interval.tick().await;
+
             loop {
+                let mut scan_bluez = false;
+
                 tokio::select! {
                     Some(()) = rx.recv() => {
                         tracing::debug!("power supply changed, rescanning");
+                        scan_bluez = true;
                     }
                     _ = interval.tick() => {}
+                    _ = bluez_interval.tick() => scan_bluez = true
                 }
 
-                let snapshot = scan_once(&mut bluez, &mut last_good, &current).await;
+                let snapshot = scan_once(&mut bluez, &mut last_good, scan_bluez).await;
                 if snapshot == current {
                     continue;
                 }
 
                 current = snapshot.clone();
-                let _ = output.send(BackendEvent::Snapshot(snapshot)).await;
+
+                // A closed channel is the only signal that the UI is gone;
+                // discarding it leaves the loop scanning forever.
+                if output
+                    .send(BackendEvent::Snapshot(snapshot))
+                    .await
+                    .is_err()
+                {
+                    tracing::debug!("the applet stopped listening, ending the backend");
+                    return;
+                }
             }
         })
     })
@@ -459,7 +600,6 @@ mod tests {
             capacity: Some(50),
             state: ChargeState::Unknown,
             connected,
-            wireless: true,
         }
     }
 
@@ -475,6 +615,27 @@ mod tests {
     fn adapter_paths_have_no_address() {
         assert_eq!(bluez_address("/org/bluez/hci0"), None);
         assert_eq!(bluez_address("/org/bluez"), None);
+    }
+
+    #[test]
+    fn incomplete_addresses_are_not_addresses() {
+        assert_eq!(bluez_address("/org/bluez/hci0/dev_"), None);
+        assert_eq!(bluez_address("/org/bluez/hci0/dev_68_CA"), None);
+        assert_eq!(bluez_address("/org/bluez/hci0/dev_68_CA_C4_D3_21_9G"), None);
+        // Not an object path, so it is a sysfs name rather than a BlueZ one.
+        assert_eq!(bluez_address("dev_68_CA_C4_D3_21_90"), None);
+    }
+
+    #[test]
+    fn a_malformed_path_hides_no_devices() {
+        // Regression: a path ending in `dev_` decoded to an empty address, and
+        // `contains("")` matches every string, so merge dropped every sysfs
+        // device and the panel showed nothing but Bluetooth entries.
+        let malformed = device("/org/bluez/hci0/dev_", "Broken", true);
+        let sysfs = device("kysona-0003:3554:F58A.0005-battery", "Compx VXE", true);
+
+        assert!(!same_device(&malformed, &sysfs));
+        assert_eq!(merge(vec![sysfs], vec![malformed]).len(), 2);
     }
 
     #[test]
@@ -506,6 +667,26 @@ mod tests {
     }
 
     #[test]
+    fn a_duplicate_keeps_the_sysfs_charge_state() {
+        // BlueZ reports a level but no charge state, so the merged entry has
+        // to take the kernel's `status` and any capacity BlueZ lacks, or a
+        // peripheral that is plugged in and charging reads as merely
+        // connected.
+        let mut bluez = device("/org/bluez/hci0/dev_68_CA_C4_D3_21_90", "AirPods Pro", true);
+        bluez.capacity = None;
+        let mut sysfs = device("hid-68:ca:c4:d3:21:90-battery", "AirPods Pro", true);
+        sysfs.state = ChargeState::Charging;
+        sysfs.capacity = Some(85);
+
+        let merged = merge(vec![sysfs], vec![bluez]);
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].state, ChargeState::Charging);
+        assert_eq!(merged[0].capacity, Some(85));
+        assert!(merged[0].connected);
+    }
+
+    #[test]
     fn keeps_devices_from_both_sources() {
         let bluez = device("/org/bluez/hci0/dev_68_CA_C4_D3_21_90", "AirPods Pro", true);
         let sysfs = device("kysona-0003:3554:F58A.0005-battery", "Compx VXE", true);
@@ -532,19 +713,40 @@ mod tests {
         // show its sysfs peripherals and must not claim anything is broken.
         let mut last = LastGood::default();
 
-        let snapshot = last.record(Some(vec![device("a", "Compx VXE", true)]), None);
+        last.record_sysfs(Some(vec![device("a", "Compx VXE", true)]));
+        last.record_bluez(None);
+
+        let snapshot = last.snapshot();
 
         assert_eq!(snapshot.devices.len(), 1);
         assert!(snapshot.faults.is_empty());
     }
 
     #[test]
+    fn a_source_that_is_not_due_keeps_its_fault() {
+        let mut last = LastGood::default();
+        let airpods = device("/org/bluez/hci0/dev_68_CA_C4_D3_21_90", "AirPods Pro", true);
+        last.record_bluez(Some(vec![airpods]));
+        last.record_bluez(None);
+
+        // The next sysfs tick does not ask BlueZ again, so the outage has to
+        // survive it rather than clear itself between BlueZ polls.
+        last.record_sysfs(Some(Vec::new()));
+
+        assert_eq!(last.snapshot().faults, vec![Fault::Bluetooth]);
+    }
+
+    #[test]
     fn a_failed_sysfs_keeps_the_bluetooth_devices() {
         let mut last = LastGood::default();
         let airpods = device("/org/bluez/hci0/dev_68_CA_C4_D3_21_90", "AirPods Pro", true);
-        last.record(Some(vec![device("a", "Compx VXE", true)]), Some(vec![airpods.clone()]));
+        last.record_sysfs(Some(vec![device("a", "Compx VXE", true)]));
+        last.record_bluez(Some(vec![airpods.clone()]));
 
-        let snapshot = last.record(None, Some(vec![airpods]));
+        last.record_sysfs(None);
+        last.record_bluez(Some(vec![airpods]));
+
+        let snapshot = last.snapshot();
 
         assert_eq!(snapshot.faults, vec![Fault::Sysfs]);
         assert_eq!(snapshot.devices.len(), 2);
@@ -554,9 +756,12 @@ mod tests {
     fn a_bluetooth_outage_keeps_its_last_devices() {
         let mut last = LastGood::default();
         let airpods = device("/org/bluez/hci0/dev_68_CA_C4_D3_21_90", "AirPods Pro", true);
-        last.record(Some(Vec::new()), Some(vec![airpods.clone()]));
+        last.record_sysfs(Some(Vec::new()));
+        last.record_bluez(Some(vec![airpods.clone()]));
 
-        let snapshot = last.record(Some(Vec::new()), None);
+        last.record_bluez(None);
+
+        let snapshot = last.snapshot();
 
         assert_eq!(snapshot.faults, vec![Fault::Bluetooth]);
         assert_eq!(snapshot.devices, vec![airpods]);
@@ -565,9 +770,12 @@ mod tests {
     #[test]
     fn a_clean_scan_clears_the_faults() {
         let mut last = LastGood::default();
-        last.record(None, None);
+        last.record_sysfs(None);
 
-        let snapshot = last.record(Some(Vec::new()), Some(Vec::new()));
+        last.record_sysfs(Some(Vec::new()));
+        last.record_bluez(Some(Vec::new()));
+
+        let snapshot = last.snapshot();
 
         assert!(snapshot.faults.is_empty());
     }
@@ -581,7 +789,7 @@ mod tests {
         let mut bluez = BluezLink::default();
         let mut last = LastGood::default();
 
-        let snapshot = scan_once(&mut bluez, &mut last, &Snapshot::default()).await;
+        let snapshot = scan_once(&mut bluez, &mut last, true).await;
 
         println!("{snapshot:#?}");
     }

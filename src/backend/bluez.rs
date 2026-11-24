@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use zbus::{OwnedObjectPath, OwnedVariant};
 
+use crate::fl;
 use super::{ChargeState, DeviceKind, WirelessDevice};
 
 const BLUEZ: &str = "org.bluez";
@@ -56,8 +57,10 @@ fn device_from_object(path: &OwnedObjectPath, interfaces: &Interfaces) -> Option
     let name = device
         .and_then(|props| props.get("Alias").or_else(|| props.get("Name")))
         .and_then(as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| path.as_str().to_owned());
+        .and_then(display_name)
+        // The object path is an identifier, not a name: it is long, spelled
+        // in hex, and changes when the device moves to another adapter.
+        .unwrap_or_else(|| fl!("unknown-device"));
 
     let connected = device
         .and_then(|props| props.get("Connected"))
@@ -78,12 +81,47 @@ fn device_from_object(path: &OwnedObjectPath, interfaces: &Interfaces) -> Option
         // BlueZ reports a level but no charge state.
         state: ChargeState::Unknown,
         connected,
-        wireless: true,
     })
 }
 
 fn as_u8(value: &OwnedVariant) -> Option<u8> {
     value.downcast_ref::<u8>().ok()
+}
+
+/// Characters that render as nothing but change how the rest of the row is
+/// laid out.
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Trims a device alias to something safe to render.
+///
+/// `Alias` is whatever the remote device advertises, and any nearby radio peer
+/// can set it: control characters, bidi overrides and zero-width joiners would
+/// reorder or hide the rest of the row, and an arbitrarily long alias distorts
+/// the popup. Two devices with the same name are still told apart by their
+/// icon and their id, so the name does not have to carry that.
+fn display_name(raw: &str) -> Option<String> {
+    const MAX: usize = 64;
+
+    let cleaned: String = raw.chars().filter(|c| !is_hidden(*c)).collect();
+    let mut name: String = cleaned.chars().take(MAX).collect();
+
+    if cleaned.chars().count() > MAX {
+        name.push('…');
+    }
+
+    let name = name.trim();
+
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_owned())
+    }
 }
 
 fn as_bool(value: &OwnedVariant) -> Option<bool> {
@@ -141,7 +179,6 @@ mod tests {
         assert_eq!(device.capacity, Some(85));
         assert_eq!(device.kind, DeviceKind::Headset);
         assert!(device.connected);
-        assert!(device.wireless);
         assert_eq!(device.id, "/org/bluez/hci0/dev_68_CA_C4_D3_21_90");
     }
 
@@ -197,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_the_object_path() {
+    fn falls_back_to_a_generic_name() {
         let path = path("/org/bluez/hci0/dev_68_CA_C4_D3_21_90");
         let interfaces = interfaces(vec![(
             BATTERY,
@@ -206,9 +243,31 @@ mod tests {
 
         let device = device_from_object(&path, &interfaces).unwrap();
 
-        assert_eq!(device.name, "/org/bluez/hci0/dev_68_CA_C4_D3_21_90");
+        assert_eq!(device.name, "Unknown device");
+        assert_eq!(device.id, "/org/bluez/hci0/dev_68_CA_C4_D3_21_90");
         assert_eq!(device.kind, DeviceKind::Other);
         assert!(!device.connected);
+    }
+
+    #[test]
+    fn strips_hidden_characters_from_the_alias() {
+        // A nearby peer advertises its own alias, so it can carry bidi
+        // overrides or joiners that reorder the rest of the row.
+        assert_eq!(
+            display_name("Air\u{202E}Pods\u{200B}").as_deref(),
+            Some("AirPods")
+        );
+        assert_eq!(display_name("\u{200E}\u{200B}").as_deref(), None);
+        assert_eq!(display_name("   ").as_deref(), None);
+    }
+
+    #[test]
+    fn truncates_a_long_alias() {
+        let long = "a".repeat(200);
+        let name = display_name(&long).expect("a long name is still a name");
+
+        assert_eq!(name.chars().count(), 65);
+        assert!(name.ends_with('…'));
     }
 
     #[test]

@@ -5,6 +5,17 @@ show-percentage = Show percentage in panel
 hide-disconnected = Hide disconnected devices
 low-threshold = Low battery warning
 
+# The sign and the low marker belong to the translation: French wants a space
+# before the `%`, and a low battery has to be readable without relying on a
+# colour.
+percentage = { $value }%
+percentage-low = { $value }% low
+percentage-unknown = Not reported
+
+# Shown when a Bluetooth device advertises no alias. The object path is an
+# identifier, not a name.
+unknown-device = Unknown device
+
 state-charging = Charging
 state-discharging = Discharging
 state-full = Full

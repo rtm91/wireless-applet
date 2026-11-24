@@ -18,15 +18,12 @@ pub fn scan() -> std::io::Result<Vec<WirelessDevice>> {
 fn scan_in(root: &Path) -> std::io::Result<Vec<WirelessDevice>> {
     let entries = std::fs::read_dir(root)?;
 
-    let mut devices: Vec<WirelessDevice> = entries
+    // Ordering belongs to `merge`, the only consumer: sorting here as well was
+    // the same work twice on every scan.
+    Ok(entries
         .flatten()
         .filter_map(|entry| read_device(&entry.path()))
-        .collect();
-
-    // Reachable devices first, so a peripheral that is switched off does not
-    // push the live ones down the list.
-    devices.sort_by(super::by_reachability);
-    Ok(devices)
+        .collect())
 }
 
 fn read_device(dir: &Path) -> Option<WirelessDevice> {
@@ -34,7 +31,12 @@ fn read_device(dir: &Path) -> Option<WirelessDevice> {
         return None;
     }
 
-    let kind = DeviceKind::from_sysfs(&read_attr(dir, "type")?);
+    // A read error here used to drop the whole device, which makes it blink
+    // out of the panel for one tick. Fall back to the name-based inference
+    // below instead; `is_wireless` still decides whether this is a peripheral.
+    let kind = read_attr(dir, "type")
+        .map(|value| DeviceKind::from_sysfs(&value))
+        .unwrap_or(DeviceKind::Other);
     let model = read_attr(dir, "model_name").unwrap_or_default();
     let scope = read_attr(dir, "scope").unwrap_or_default();
     let wireless = read_attr(dir, "wireless").as_deref() == Some("1");
@@ -70,7 +72,6 @@ fn read_device(dir: &Path) -> Option<WirelessDevice> {
         capacity,
         state,
         connected: read_connected(dir, &scope, reported),
-        wireless,
     })
 }
 
@@ -192,17 +193,31 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Fixture(PathBuf);
 
     impl Fixture {
+        /// Builds a power supply directory that is unique to this process and
+        /// call.
+        ///
+        /// A predictable name lets two checkouts tested at the same time wipe
+        /// each other's fixtures, and lets any local process pre-create the
+        /// path before the test does.
         fn new(name: &str, attrs: &[(&str, &str)]) -> Self {
-            let dir = std::env::temp_dir().join(format!("wireless-applet-{name}"));
-            let _ = fs::remove_dir_all(&dir);
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+
+            let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "wireless-applet-{}-{unique}-{name}",
+                std::process::id()
+            ));
+
             fs::create_dir_all(&dir).unwrap();
             for (key, value) in attrs {
                 fs::write(dir.join(key), value).unwrap();
             }
+
             Self(dir)
         }
     }
@@ -317,7 +332,6 @@ mod tests {
         assert_eq!(device.capacity, Some(60));
         assert_eq!(device.state, ChargeState::Unknown);
         assert!(!device.connected);
-        assert!(!device.wireless);
     }
 
     #[test]
@@ -607,8 +621,10 @@ mod tests {
 
     #[test]
     fn an_unreadable_power_supply_tree_is_an_error() {
-        let missing = std::env::temp_dir().join("wireless-applet-no-such-tree");
-        let _ = fs::remove_dir_all(&missing);
+        let missing = std::env::temp_dir().join(format!(
+            "wireless-applet-{}-no-such-tree",
+            std::process::id()
+        ));
 
         assert!(scan_in(&missing).is_err());
     }

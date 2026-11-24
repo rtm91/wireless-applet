@@ -19,8 +19,10 @@ build:
 build-debug:
     cargo build
 
-# Installs into the system prefix (needs root)
-install: build
+# Installs the already-built binary into the system prefix (needs root).
+# Build as your own user first: cargo is not run here, so `sudo just install`
+# never executes anything out of a caller-writable checkout.
+install:
     install -Dm0755 target/{{target}}/{{bin}} {{bindir}}/{{bin}}
     install -Dm0644 data/{{appid}}.desktop {{sharedir}}/applications/{{appid}}.desktop
     install -Dm0644 data/{{appid}}.metainfo.xml {{metainfodir}}/{{appid}}.metainfo.xml

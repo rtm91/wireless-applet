@@ -25,12 +25,15 @@ just run            # runs the applet outside the panel
 ## Install
 
 ```sh
-just install-user   # into ~/.local, no root needed
-just install        # into /usr, needs root
+just install-user               # into ~/.local, no root needed
+just build && sudo just install # into /usr, needs root
 ```
 
 Both install the binary, the desktop entry, the symbolic icon and the
 metainfo. `just uninstall-user` and `just uninstall` remove them again.
+
+`just install` only copies the artifacts: it never runs cargo, so the build
+happens as you and root only ever writes the finished files.
 
 `just validate` checks the desktop entry and the metainfo against their specs.
 

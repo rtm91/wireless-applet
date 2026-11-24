@@ -90,7 +90,7 @@ impl Applet {
         if self.config.show_percentage
             && let Some(capacity) = device.capacity
         {
-            let label = self.core.applet.text(format!("{capacity}%"));
+            let label = self.core.applet.text(fl!("percentage", value = capacity));
             let label = if horizontal {
                 label
             } else {
@@ -282,12 +282,19 @@ impl cosmic::Application for Applet {
                             let new_id = Id::unique();
                             state.popup = Some(new_id);
 
+                            // The parent id is absent until the panel has told
+                            // the applet its main window. libcosmic falls back
+                            // to the reserved id, which costs the popup its
+                            // anchor; unwrapping instead would abort the whole
+                            // applet, because the release profile is
+                            // `panic = "abort"`.
+                            let main = state
+                                .core
+                                .main_window_id()
+                                .unwrap_or(window::Id::RESERVED);
+
                             let mut settings = state.core.applet.get_popup_settings(
-                                state.core.main_window_id().unwrap(),
-                                new_id,
-                                None,
-                                None,
-                                None,
+                                main, new_id, None, None, None,
                             );
 
                             settings.positioner.anchor_rect = Rectangle {
@@ -416,9 +423,14 @@ fn popup_content<'a>(
 }
 
 /// Dims text for devices that are out of range.
+///
+/// Half transparency takes the contrast of a light theme down to roughly 3:1,
+/// under the 4.5:1 floor for body text, which made the dimmed rows the hardest
+/// thing in the popup to read. Three quarters keeps them secondary without
+/// going below it.
 fn dimmed(theme: &cosmic::Theme) -> cosmic::iced::advanced::widget::text::Style {
     let mut color = theme.cosmic().background(theme.transparent).component.on;
-    color.alpha *= 0.5;
+    color.alpha *= 0.75;
     cosmic::iced::advanced::widget::text::Style {
         color: Some(color.into()),
         ..Default::default()
@@ -457,8 +469,14 @@ fn device_row(device: &WirelessDevice, low_threshold: u8) -> Element<'_, Message
     details.push(text::caption(device.status_label()).into());
 
     let capacity = match device.capacity {
-        Some(value) if device.connected => format!("{value}%"),
-        _ => "--".to_owned(),
+        // The marker is text as well as colour. Signalling a low battery with
+        // a colour alone loses it under a monochrome or high-contrast theme,
+        // and a screen reader never announces the colour at all.
+        Some(value) if device.connected && value <= low_threshold => {
+            fl!("percentage-low", value = value)
+        }
+        Some(value) if device.connected => fl!("percentage", value = value),
+        _ => fl!("percentage-unknown"),
     };
 
     let capacity = text::body(capacity);
@@ -485,4 +503,57 @@ fn device_row(device: &WirelessDevice, low_threshold: u8) -> Element<'_, Message
         .spacing(12),
     )
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(connected: bool) -> WirelessDevice {
+        WirelessDevice {
+            id: "kysona-0003:3554:F58A.0005-battery".to_owned(),
+            name: "Compx VXE".to_owned(),
+            kind: backend::DeviceKind::Mouse,
+            capacity: Some(35),
+            state: ChargeState::Discharging,
+            connected,
+        }
+    }
+
+    #[test]
+    fn the_percentage_carries_the_sign_from_the_translation() {
+        // Fluent owns the number and the sign, so a translation can space them
+        // the way its language wants; this used to be `format!` in the view.
+        // The number arrives wrapped in the bidi isolation marks U+2068/U+2069,
+        // which is what stops it reordering against the sign in an RTL locale.
+        assert_eq!(crate::fl!("percentage", value = 35u8), "\u{2068}35\u{2069}%");
+        assert_eq!(
+            crate::fl!("percentage-low", value = 7u8),
+            "\u{2068}7\u{2069}% low"
+        );
+    }
+
+    #[test]
+    fn an_empty_list_says_which_kind_of_empty_it_is() {
+        let config = Config::default();
+
+        assert_eq!(empty_message(&[], &[], &config), "No wireless devices found");
+
+        // A source that could not be read is not an empty desk.
+        assert_eq!(
+            empty_message(&[], &[Fault::Sysfs], &config),
+            "Could not read the device list"
+        );
+
+        // Nor is a filter that hid everything an empty desk.
+        let hiding = Config {
+            hide_disconnected: true,
+            ..Config::default()
+        };
+
+        assert_eq!(
+            empty_message(&[device(false)], &[], &hiding),
+            "Every device is switched off or out of range"
+        );
+    }
 }

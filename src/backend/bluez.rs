@@ -81,6 +81,7 @@ fn device_from_object(path: &OwnedObjectPath, interfaces: &Interfaces) -> Option
         // BlueZ reports a level but no charge state.
         state: ChargeState::Unknown,
         connected,
+        recently_seen: false,
     })
 }
 

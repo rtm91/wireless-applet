@@ -54,12 +54,14 @@ fn read_device(dir: &Path) -> Option<WirelessDevice> {
     let reported = ChargeState::from_sysfs(&read_attr(dir, "status").unwrap_or_default());
 
     // Plenty of devices report `Discharging` no matter what, so a battery at
-    // full is reported as full. This is a display correction only: the
+    // full is reported as full. `Charging` is the one state that overrides
+    // that: a device on its cable at 100% is where the charging mark matters
+    // most, and the driver said so. This is a display correction only: the
     // reachability check below has to see the state the device actually
-    // reported, because the Logitech quirk treats a known state as proof the
-    // link is up. Feeding it `Full` here would report a switched-off
-    // peripheral at 100% as connected, permanently.
-    let state = if capacity == Some(100) {
+    // reported, because a known state is treated as proof that the link is up.
+    // Feeding it `Full` here would report a switched-off peripheral at 100% as
+    // connected, permanently.
+    let state = if capacity == Some(100) && reported != ChargeState::Charging {
         ChargeState::Full
     } else {
         reported
@@ -72,6 +74,7 @@ fn read_device(dir: &Path) -> Option<WirelessDevice> {
         capacity,
         state,
         connected: read_connected(dir, &scope, reported),
+        recently_seen: false,
     })
 }
 
@@ -111,16 +114,13 @@ fn read_connected(dir: &Path, scope: &str, state: ChargeState) -> bool {
 
     let link_up = value == "1";
 
-    // Logitech devices reuse `online` for battery status instead: it reads 0
-    // while the device is wired or charging, where `status` is still
-    // meaningful. Only treat that as a disconnect when the charge state is
-    // unknown as well.
-    let logitech_quirk = !link_up
-        && state != ChargeState::Unknown
-        && read_attr(dir, "manufacturer")
-            .is_some_and(|vendor| vendor.to_ascii_lowercase().contains("logitech"));
-
-    link_up || logitech_quirk
+    // `online` is not defined for a device-scoped supply, and drivers use it
+    // inconsistently: Logitech peripherals and the `kysona` mice both report 0
+    // while they sit on a charging cable, with `status` still live. A charge
+    // state the driver actually determined is evidence that the peripheral is
+    // there and talking, so it decides; `online` only settles the case where
+    // the driver says nothing at all.
+    link_up || state != ChargeState::Unknown
 }
 
 fn read_attr(dir: &Path, name: &str) -> Option<String> {
@@ -479,6 +479,28 @@ mod tests {
     }
 
     #[test]
+    fn full_capacity_does_not_overwrite_charging() {
+        // Measured on a `kysona` mouse on its cable: capacity 100, status
+        // Charging. Taking the full battery for "done" hid the charging mark
+        // exactly when it was true.
+        let fixture = Fixture::new(
+            "full-capacity-charging",
+            &[
+                ("type", "Mouse"),
+                ("scope", "Device"),
+                ("online", "1"),
+                ("capacity", "100"),
+                ("status", "Charging"),
+            ],
+        );
+
+        let device = read_device(&fixture.0).unwrap();
+
+        assert_eq!(device.state, ChargeState::Charging);
+        assert!(device.connected);
+    }
+
+    #[test]
     fn logitech_offline_with_known_state_stays_connected() {
         let fixture = Fixture::new(
             "logitech-wired",
@@ -538,14 +560,35 @@ mod tests {
     }
 
     #[test]
-    fn other_vendors_offline_is_disconnected() {
+    fn a_reported_charge_state_means_the_peripheral_is_present() {
+        // Measured on a `kysona` dongle: `online` reads 0 for minutes at a time
+        // while the mouse charges on its cable, `status` still says Charging.
+        // Taking that for a disconnect hides the device entirely under
+        // "Hide disconnected devices".
         let fixture = Fixture::new(
-            "other-vendor-off",
+            "charging-off-link",
             &[
                 ("type", "Mouse"),
                 ("scope", "Device"),
                 ("online", "0"),
                 ("status", "Charging"),
+                ("manufacturer", "Compx"),
+                ("capacity", "95"),
+            ],
+        );
+
+        assert!(read_device(&fixture.0).unwrap().connected);
+    }
+
+    #[test]
+    fn an_unknown_charge_state_leaves_the_link_state_to_online() {
+        let fixture = Fixture::new(
+            "unknown-off-link",
+            &[
+                ("type", "Mouse"),
+                ("scope", "Device"),
+                ("online", "0"),
+                ("status", "Unknown"),
                 ("manufacturer", "Compx"),
                 ("capacity", "60"),
             ],

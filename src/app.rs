@@ -66,11 +66,12 @@ pub enum Message {
 }
 
 impl Applet {
-    /// One panel entry: the device's own icon, then its charge.
+    /// One panel entry: the device's own icon, a charging mark while the
+    /// battery is filling, then its charge.
     ///
-    /// Only reachable devices get an entry. A device that is out of range
-    /// keeps reporting its last known capacity, which would otherwise pin the
-    /// panel to a stale number.
+    /// A device keeps its entry while it is reachable, or while it was
+    /// reachable inside the backend's waiting window. Only the popup dims the
+    /// entries that are no longer live.
     fn device_group(
         &self,
         device: &WirelessDevice,
@@ -78,7 +79,7 @@ impl Applet {
         suggested_size: (u16, u16),
         spacing: u16,
     ) -> Element<'_, Message> {
-        let mut children: Vec<Element<'_, Message>> = Vec::with_capacity(2);
+        let mut children: Vec<Element<'_, Message>> = Vec::with_capacity(3);
 
         children.push(
             icon::from_name(device.kind.icon_name())
@@ -87,10 +88,33 @@ impl Applet {
                 .into(),
         );
 
+        // The panel has no room for a word, so a charging device says it with
+        // a glyph rather than with the popup's colour alone.
+        if device.connected
+            && device.state == ChargeState::Charging
+            && let Some(capacity) = device.capacity
+        {
+            children.push(
+                icon::from_name(charging_icon_name(capacity))
+                    .size(suggested_size.0)
+                    .icon()
+                    .into(),
+            );
+        }
+
         if self.config.show_percentage
             && let Some(capacity) = device.capacity
         {
             let label = self.core.applet.text(fl!("percentage", value = capacity));
+
+            // A number that is only last known should not look live, even in
+            // the panel.
+            let label = if device.connected {
+                label
+            } else {
+                label.class(DIMMED)
+            };
+
             let label = if horizontal {
                 label
             } else {
@@ -230,15 +254,12 @@ impl cosmic::Application for Applet {
         let applet_padding = self.core.applet.suggested_padding(true);
         let group_spacing = theme::active().cosmic().spacing.space_xxs;
 
-        let connected: Vec<&WirelessDevice> = self
-            .devices
-            .iter()
-            .filter(|device| device.connected)
-            .collect();
+        let shown: Vec<&WirelessDevice> =
+            self.devices.iter().filter(|device| on_panel(device)).collect();
 
-        let mut groups: Vec<Element<'_, Message>> = Vec::with_capacity(connected.len());
+        let mut groups: Vec<Element<'_, Message>> = Vec::with_capacity(shown.len());
 
-        if connected.is_empty() {
+        if shown.is_empty() {
             groups.push(
                 icon::from_name(ICON)
                     .size(suggested_size.0)
@@ -246,7 +267,7 @@ impl cosmic::Application for Applet {
                     .into(),
             );
         } else {
-            for device in connected {
+            for device in shown {
                 groups.push(self.device_group(device, horizontal, suggested_size, group_spacing));
             }
         }
@@ -342,6 +363,26 @@ impl cosmic::Application for Applet {
     }
 }
 
+/// Whether a device gets a panel entry.
+///
+/// A peripheral on its charging cable drops its link for minutes at a time —
+/// the `kysona` dongle reports `online=0` while the mouse sits on the cable —
+/// and hiding it for those minutes made the percentage disappear exactly when
+/// someone was watching it. A device that was reachable inside the waiting
+/// window keeps its entry.
+fn on_panel(device: &WirelessDevice) -> bool {
+    device.connected || device.recently_seen
+}
+
+/// Whether a device is listed in the popup.
+///
+/// "Hide disconnected devices" is a request to hide devices that are gone, not
+/// ones that stepped away: a device still inside the waiting window is shown
+/// with its last known state rather than dropped.
+fn in_popup(device: &WirelessDevice, hide_disconnected: bool) -> bool {
+    !hide_disconnected || device.connected || device.recently_seen
+}
+
 /// What to say when the device list comes out empty.
 ///
 /// An unreadable source, an empty desk and a filter that hid everything are
@@ -369,7 +410,7 @@ fn popup_content<'a>(
 
     let visible: Vec<&WirelessDevice> = devices
         .iter()
-        .filter(|device| device.connected || !config.hide_disconnected)
+        .filter(|device| in_popup(device, config.hide_disconnected))
         .collect();
 
     let mut rows: Vec<Element<'_, Message>> = Vec::with_capacity(visible.len());
@@ -457,6 +498,60 @@ const DIMMED: theme::Text = theme::Text::Custom(dimmed);
 const CHARGING: theme::Text = theme::Text::Custom(charging);
 const LOW: theme::Text = theme::Text::Custom(low);
 
+/// The charge a row shows.
+///
+/// A number from a device that has been gone for longer than the waiting
+/// window is not a reading, it is a memory, so it is not shown as one.
+fn capacity_text(device: &WirelessDevice, low_threshold: u8) -> String {
+    match device.capacity {
+        // The marker is text as well as colour. Signalling a low battery with
+        // a colour alone loses it under a monochrome or high-contrast theme,
+        // and a screen reader never announces the colour at all.
+        Some(value) if device.connected && value <= low_threshold => {
+            fl!("percentage-low", value = value)
+        }
+        Some(value) if device.connected || device.recently_seen => {
+            fl!("percentage", value = value)
+        }
+        _ => fl!("percentage-unknown"),
+    }
+}
+
+fn capacity_class(device: &WirelessDevice, low_threshold: u8) -> theme::Text {
+    if !device.connected {
+        DIMMED
+    } else if device.state == ChargeState::Charging {
+        CHARGING
+    } else if device.capacity.is_some_and(|value| value <= low_threshold) {
+        LOW
+    } else {
+        theme::Text::Default
+    }
+}
+
+/// The ten-percent steps the freedesktop themes ship charging glyphs for.
+///
+/// There is no plain `battery-charging-symbolic`: the name has to carry a
+/// level, and a full battery on a cable is `-charged` rather than `-charging`.
+/// Both Adwaita and Pop ship all eleven.
+const CHARGING_ICONS: [&str; 11] = [
+    "battery-level-0-charging-symbolic",
+    "battery-level-10-charging-symbolic",
+    "battery-level-20-charging-symbolic",
+    "battery-level-30-charging-symbolic",
+    "battery-level-40-charging-symbolic",
+    "battery-level-50-charging-symbolic",
+    "battery-level-60-charging-symbolic",
+    "battery-level-70-charging-symbolic",
+    "battery-level-80-charging-symbolic",
+    "battery-level-90-charging-symbolic",
+    "battery-level-100-charged-symbolic",
+];
+
+fn charging_icon_name(capacity: u8) -> &'static str {
+    CHARGING_ICONS[usize::from(capacity.min(100) / 10)]
+}
+
 fn device_row(device: &WirelessDevice, low_threshold: u8) -> Element<'_, Message> {
     let mut details: Vec<Element<'_, Message>> = Vec::with_capacity(2);
 
@@ -468,27 +563,8 @@ fn device_row(device: &WirelessDevice, low_threshold: u8) -> Element<'_, Message
     });
     details.push(text::caption(device.status_label()).into());
 
-    let capacity = match device.capacity {
-        // The marker is text as well as colour. Signalling a low battery with
-        // a colour alone loses it under a monochrome or high-contrast theme,
-        // and a screen reader never announces the colour at all.
-        Some(value) if device.connected && value <= low_threshold => {
-            fl!("percentage-low", value = value)
-        }
-        Some(value) if device.connected => fl!("percentage", value = value),
-        _ => fl!("percentage-unknown"),
-    };
-
-    let capacity = text::body(capacity);
-    let capacity: Element<'_, Message> = if !device.connected {
-        capacity.class(DIMMED).into()
-    } else if device.state == ChargeState::Charging {
-        capacity.class(CHARGING).into()
-    } else if device.capacity.is_some_and(|value| value <= low_threshold) {
-        capacity.class(LOW).into()
-    } else {
-        capacity.into()
-    };
+    let capacity = text::body(capacity_text(device, low_threshold))
+        .class(capacity_class(device, low_threshold));
 
     padded_control(
         row::with_children(vec![
@@ -497,7 +573,7 @@ fn device_row(device: &WirelessDevice, low_threshold: u8) -> Element<'_, Message
                 .icon()
                 .into(),
             column::with_children(details).width(Length::Fill).into(),
-            capacity,
+            capacity.into(),
         ])
         .align_y(Alignment::Center)
         .spacing(12),
@@ -517,6 +593,7 @@ mod tests {
             capacity: Some(35),
             state: ChargeState::Discharging,
             connected,
+            recently_seen: false,
         }
     }
 
@@ -555,5 +632,59 @@ mod tests {
             empty_message(&[device(false)], &[], &hiding),
             "Every device is switched off or out of range"
         );
+    }
+
+    #[test]
+    fn a_device_on_its_cable_keeps_its_entry() {
+        // The dongle drops the link for minutes while the mouse charges, so a
+        // disconnected device inside the waiting window is still the device its
+        // owner is looking at.
+        let charging = WirelessDevice {
+            recently_seen: true,
+            ..device(false)
+        };
+
+        assert!(on_panel(&charging));
+        assert!(in_popup(&charging, true));
+    }
+
+    #[test]
+    fn a_device_that_is_gone_loses_its_entry() {
+        let gone = device(false);
+
+        assert!(!on_panel(&gone));
+        assert!(!in_popup(&gone, true));
+        // Listing everything is what the setting being off means.
+        assert!(in_popup(&gone, false));
+    }
+
+    #[test]
+    fn a_last_seen_device_still_shows_its_charge() {
+        let seen = WirelessDevice {
+            recently_seen: true,
+            ..device(false)
+        };
+
+        assert_eq!(capacity_text(&seen, 20), crate::fl!("percentage", value = 35u8));
+
+        // Gone for longer than the window: the number is a memory, not a
+        // reading, and saying so is the whole reason the row has a label.
+        assert_eq!(
+            capacity_text(&device(false), 20),
+            crate::fl!("percentage-unknown")
+        );
+    }
+
+    #[test]
+    fn the_charging_glyph_follows_the_level() {
+        assert_eq!(charging_icon_name(0), "battery-level-0-charging-symbolic");
+        assert_eq!(charging_icon_name(95), "battery-level-90-charging-symbolic");
+
+        // A full battery on a cable is charged, not charging: that is the only
+        // name the themes ship for this level.
+        assert_eq!(charging_icon_name(100), "battery-level-100-charged-symbolic");
+
+        // A driver that reports nonsense still lands on a real icon.
+        assert_eq!(charging_icon_name(255), "battery-level-100-charged-symbolic");
     }
 }

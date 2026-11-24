@@ -5,7 +5,8 @@ pub mod bluez;
 pub mod sysfs;
 
 use std::cmp::Ordering;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use cosmic::iced::Subscription;
 use cosmic::iced::futures::SinkExt;
@@ -35,6 +36,13 @@ pub struct WirelessDevice {
     /// mouse that is switched off or out of range reports `online=0` while
     /// leaving its last known capacity in place.
     pub connected: bool,
+    /// The device reported as connected within the recent window.
+    ///
+    /// A peripheral on a charging cable stops answering for tens of seconds at
+    /// a time while it sleeps, which is not the same as being switched off or
+    /// out of range. Kept separate from `connected` so the link state itself
+    /// stays truthful.
+    pub recently_seen: bool,
 }
 
 impl WirelessDevice {
@@ -45,12 +53,18 @@ impl WirelessDevice {
     /// a level but no charge state, so a reachable Bluetooth device reads as
     /// connected rather than unknown.
     pub fn status_label(&self) -> String {
-        if !self.connected {
-            fl!("state-disconnected")
-        } else if self.state == ChargeState::Unknown {
-            fl!("state-connected")
+        if self.connected {
+            if self.state == ChargeState::Unknown {
+                fl!("state-connected")
+            } else {
+                self.state.label()
+            }
+        } else if self.recently_seen {
+            // The reading predates the sleep, so say that rather than calling
+            // a peripheral that is on a charging cable gone.
+            fl!("state-last-seen")
         } else {
-            self.state.label()
+            fl!("state-disconnected")
         }
     }
 }
@@ -182,6 +196,14 @@ const MONITOR_TIMEOUT_MS: i32 = 1_000;
 /// moves over minutes, so a slower cadence is still responsive while cutting
 /// the bus traffic tenfold.
 const BLUEZ_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How long a device keeps its place after it stops reporting as connected.
+///
+/// A peripheral on a charging cable goes quiet for tens of seconds at a time —
+/// long enough that a single missed scan used to remove it from the panel — and
+/// comes back on its own. Five minutes covers that while still letting a
+/// peripheral that was genuinely switched off drop off the list.
+const RECENT_WINDOW: Duration = Duration::from_secs(300);
 
 /// How long a single BlueZ call may take before it counts as a failure.
 ///
@@ -369,6 +391,8 @@ struct LastGood {
     /// machine without bluetoothd from one whose bluetoothd stopped.
     bluez_seen: bool,
     faults: Vec<Fault>,
+    /// When each device was last seen connected.
+    recent: HashMap<String, Instant>,
 }
 
 impl LastGood {
@@ -402,12 +426,16 @@ impl LastGood {
     }
 
     /// What to publish: both sources merged, with the faults as they stand.
-    fn snapshot(&self) -> Snapshot {
+    fn snapshot(&mut self) -> Snapshot {
+        let mut devices = merge(
+            self.sysfs.clone().unwrap_or_default(),
+            self.bluez.clone().unwrap_or_default(),
+        );
+
+        mark_recent(&mut devices, &mut self.recent, Instant::now());
+
         Snapshot {
-            devices: merge(
-                self.sysfs.clone().unwrap_or_default(),
-                self.bluez.clone().unwrap_or_default(),
-            ),
+            devices,
             faults: self.faults.clone(),
         }
     }
@@ -419,6 +447,29 @@ impl LastGood {
             self.faults.push(fault);
         }
     }
+}
+
+/// Records which devices are connected now, and marks the ones that were
+/// connected recently enough to stay listed.
+///
+/// `now` is a parameter so the window can be tested without waiting for it.
+fn mark_recent(
+    devices: &mut [WirelessDevice],
+    recent: &mut HashMap<String, Instant>,
+    now: Instant,
+) {
+    for device in devices.iter_mut() {
+        if device.connected {
+            recent.insert(device.id.clone(), now);
+            device.recently_seen = true;
+        } else {
+            device.recently_seen = recent
+                .get(&device.id)
+                .is_some_and(|seen| now.saturating_duration_since(*seen) < RECENT_WINDOW);
+        }
+    }
+
+    recent.retain(|_, seen| now.saturating_duration_since(*seen) < RECENT_WINDOW);
 }
 
 /// Reads whichever sources are due, and returns what to publish.
@@ -600,6 +651,7 @@ mod tests {
             capacity: Some(50),
             state: ChargeState::Unknown,
             connected,
+            recently_seen: false,
         }
     }
 
@@ -764,7 +816,15 @@ mod tests {
         let snapshot = last.snapshot();
 
         assert_eq!(snapshot.faults, vec![Fault::Bluetooth]);
-        assert_eq!(snapshot.devices, vec![airpods]);
+        // The device was reachable, so the snapshot carries it and records the
+        // sighting that keeps it listed through the next outage.
+        assert_eq!(
+            snapshot.devices,
+            vec![WirelessDevice {
+                recently_seen: true,
+                ..airpods
+            }]
+        );
     }
 
     #[test]
@@ -835,5 +895,53 @@ mod tests {
         );
         assert_eq!(DeviceKind::from_bluez_icon("phone"), DeviceKind::Other);
         assert_eq!(DeviceKind::from_bluez_icon(""), DeviceKind::Other);
+    }
+
+    #[test]
+    fn a_device_on_its_cable_stays_listed_inside_the_window() {
+        // Measured: the `kysona` dongle reports `online=0` for minutes at a
+        // time while the mouse charges, so the link coming down is not the
+        // device leaving.
+        let mut devices = vec![device("a", "Compx VXE", true)];
+        let mut recent = HashMap::new();
+        let now = Instant::now();
+
+        mark_recent(&mut devices, &mut recent, now);
+        assert!(devices[0].recently_seen);
+
+        devices[0].connected = false;
+        mark_recent(&mut devices, &mut recent, now + Duration::from_secs(60));
+
+        assert!(devices[0].recently_seen);
+        assert_eq!(devices[0].status_label(), "Last seen");
+    }
+
+    #[test]
+    fn a_device_gone_for_longer_than_the_window_loses_its_entry() {
+        let mut devices = vec![device("a", "Compx VXE", true)];
+        let mut recent = HashMap::new();
+        let now = Instant::now();
+
+        mark_recent(&mut devices, &mut recent, now);
+
+        devices[0].connected = false;
+        let later = now + RECENT_WINDOW + Duration::from_secs(1);
+        mark_recent(&mut devices, &mut recent, later);
+
+        assert!(!devices[0].recently_seen);
+        assert_eq!(devices[0].status_label(), "Disconnected");
+        // The sighting goes with it, so a device that comes back later starts a
+        // fresh window instead of inheriting one.
+        assert!(recent.is_empty());
+    }
+
+    #[test]
+    fn a_device_that_never_connected_was_not_recently_seen() {
+        let mut devices = vec![device("a", "Compx VXE", false)];
+        let mut recent = HashMap::new();
+
+        mark_recent(&mut devices, &mut recent, Instant::now());
+
+        assert!(!devices[0].recently_seen);
     }
 }

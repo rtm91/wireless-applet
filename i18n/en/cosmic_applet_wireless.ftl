@@ -24,3 +24,7 @@ state-empty = Empty
 state-unknown = Unknown
 state-connected = Connected
 state-disconnected = Disconnected
+
+# Shown when the link looks down but the driver reported a charge state since
+# the device was last usable, e.g. a mouse charging on its cable.
+state-last-seen = Last seen

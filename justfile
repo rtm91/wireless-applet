@@ -59,5 +59,16 @@ validate:
 check:
     cargo clippy --all-targets -- -W clippy::all
 
+# Runs the unit tests. The live-hardware smoke tests stay ignored: `just test
+# -- --ignored` runs those too.
+test:
+    cargo test --locked
+
+# Checks the dependency tree against the RustSec database. Needs cargo-audit
+# installed; there is no lockfile checksum for the libcosmic git dependency, so
+# this is the only way to hear about an advisory against it.
+audit:
+    cargo audit --deny warnings
+
 fmt:
     cargo fmt

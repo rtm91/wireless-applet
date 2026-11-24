@@ -15,8 +15,6 @@ fn main() -> cosmic::iced::Result {
 
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let _ = tracing_log::LogTracer::init();
-
     tracing::info!("Starting wireless applet with version {VERSION}");
 
     cosmic_applet_wireless::run()

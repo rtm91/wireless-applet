@@ -65,19 +65,33 @@ Two sources are merged into one list:
 
 A Bluetooth HID peripheral can appear in both. The kernel names its supply
 after the device's address, so the address is the identifier the two sources
-share, and BlueZ wins on a match because it knows the real link state.
+share. Each source keeps what only it knows: BlueZ decides the link state and
+the name, while the kernel supplies the charge state, which BlueZ does not
+report.
 
-Both sources are polled once a second. Polling is the only option for the
-`kysona` driver: it computes `capacity` and `status` on read and never calls
+sysfs is polled once a second. Polling is the only option for the `kysona`
+driver: it computes `capacity` and `status` on read and never calls
 `power_supply_changed()`, so no uevent and no inotify notification ever fires.
 A udev monitor still runs alongside the poll to catch genuine hotplug, such as
 the receiver being plugged in or pulled out.
+
+BlueZ is asked every ten seconds instead. That argument does not extend to it:
+`GetManagedObjects` walks every adapter, device and remote GATT object, while a
+charge level moves over minutes rather than seconds.
 
 ## Known limitations
 
 - Peripherals that only expose battery through a vendor protocol do not
   appear. BlueZ publishes `Battery1` only for devices that expose the standard
-  GATT battery service, which AirPods and similar do not.
+  GATT battery service.
+- A Bluetooth device drops out of the list while it is idle, because BlueZ
+  withdraws `Battery1` then. A sysfs peripheral instead stays and is dimmed,
+  because the kernel keeps reporting its last known charge.
+- A peripheral that reports only a coarse `capacity_level` shows the level as a
+  percentage. `Unknown` is shown as "Not reported" rather than guessed at.
+- The low battery warning is a label and a colour in the panel and the popup.
+  It is not a notification, so it cannot interrupt when you are looking
+  elsewhere.
 - Logitech peripherals whose supply is named after the driver
   (`hidpp_battery_0`) do not match their BlueZ entry and show up twice. A
   visible duplicate was chosen over a silent wrong merge.
